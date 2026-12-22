@@ -4,7 +4,7 @@ A self-hosted inventory manager for Beanie Babies and resale collectibles. Dark 
 
 **Zero dependencies. Runs entirely in the browser. Free to host on GitHub Pages.**
 
-Current version: **v1.4.0**. See the [Changelog](#changelog) at the bottom for release history.
+Current version: **v1.4.1**. See the [Changelog](#changelog) at the bottom for release history.
 
 ---
 
@@ -209,6 +209,10 @@ No `node_modules`. No build step. Just open and use.
 ---
 
 ## Changelog
+
+### v1.4.1 (2026-12-22)
+
+Fix: on the first visit after an update, a signed-in user could land in Guest mode and see only the copy of the data on that device. Reloading the page fixed it. The sign-in was finishing before the page was ready to hear about it, so it was missed. The app now picks up a sign-in that finished early, and ignores a repeat of the same sign-in so nothing runs twice.
 
 ### v1.4.0: Listing history, daily checks and aging reminders (2026-12-22)
 
