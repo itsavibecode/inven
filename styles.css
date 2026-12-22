@@ -2042,3 +2042,48 @@ select.needs-choice {
 .review-row + .review-row { margin-top: 0.75rem; padding-top: 0.75rem; border-top: 1px solid var(--border); }
 .review-text .btn { align-self: flex-start; margin-top: 0.3rem; }
 .review-dup { font-size: 0.78rem; color: var(--amber); }
+
+/* ============ HISTORY TAB ============ */
+.hist-list { list-style: none; margin: 0; padding: 0; }
+.hist-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.25rem 0.9rem;
+  padding: 0.7rem 0;
+  border-bottom: 1px solid var(--border);
+}
+.hist-row:first-child { padding-top: 0; }
+.hist-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  flex: 0 0 auto;
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  color: var(--text-2);
+}
+.hist-text {
+  flex: 1 1 14rem;
+  min-width: 0;
+  font-size: 0.88rem;
+  color: var(--text-0);
+  overflow-wrap: anywhere;
+}
+.hist-pill {
+  display: inline-block;
+  padding: 0.15rem 0.5rem;
+  border-radius: var(--radius-sm);
+  font-family: var(--font-mono);
+  font-size: 0.65rem;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+.hist-you { color: var(--accent); background: var(--accent-dim); }
+.hist-ebay { color: var(--blue); background: var(--blue-dim); }
+.hist-poshmark { color: var(--purple); background: var(--purple-dim); }
+.hist-import { color: var(--text-1); background: var(--bg-3); }
+.hist-reminder { color: var(--amber); background: var(--amber-dim); }
+.hist-empty { color: var(--text-2); font-size: 0.88rem; margin: 0 0 1rem; }
+.hist-foot { color: var(--text-2); font-size: 0.78rem; margin: 1rem 0 0; }

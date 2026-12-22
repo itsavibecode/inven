@@ -66,6 +66,12 @@ const DEMO_ITEMS = [
     research_guide_avg: '40.00', research_guide_date: '',
     research_guide_notes: '',
     private_notes: 'Picked up at estate sale for $5, original owner kept in display case.',
+    original_price: '52.00',
+    history: [
+      { at: '2026-04-22T10:15:00Z', source: 'user', kind: 'created' },
+      { at: '2026-04-25T14:30:00Z', source: 'user', kind: 'status', field: 'status', from: 'Ready to List', to: 'Listed - Both' },
+      { at: '2026-07-14T16:02:00Z', source: 'user', kind: 'price', field: 'price', from: '52.00', to: '45.00' }
+    ],
     created_at: '2026-04-22T10:15:00Z', updated_at: '2026-04-25T14:30:00Z'
   },
   {
@@ -92,6 +98,12 @@ const DEMO_ITEMS = [
     research_ebay_notes: 'Recent sold range $950-$1300',
     research_guide_avg: '1500.00',
     quantity: 1, photos: ['demo-photos/peanut-royal-blue.jpg'],
+    original_price: '1350.00',
+    history: [
+      { at: '2026-04-19T08:00:00Z', source: 'user', kind: 'created' },
+      { at: '2026-04-20T09:45:00Z', source: 'import', kind: 'imported', note: 'Filled 14 fields from eBay listing' },
+      { at: '2026-09-03T13:20:00Z', source: 'user', kind: 'price', field: 'price', from: '1350.00', to: '1200.00' }
+    ],
     created_at: '2026-04-19T08:00:00Z', updated_at: '2026-04-20T09:45:00Z'
   },
   {

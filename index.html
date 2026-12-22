@@ -236,6 +236,7 @@
       <button class="tab-btn" data-tab="shipping">Shipping</button>
       <button class="tab-btn" data-tab="fees">Fees &amp; Profit</button>
       <button class="tab-btn" data-tab="photos">Photos &amp; Notes</button>
+      <button class="tab-btn" data-tab="history">History</button>
     </nav>
 
     <form class="modal-form" id="itemForm">
@@ -573,6 +574,10 @@
             <input type="number" step="0.01" name="price" placeholder="0.00" />
           </div>
           <div class="field">
+            <label>First asking price <span class="info-tip" data-tip="The first asking price. Filled automatically the first time the price changes; edit it if you know the real first price.">?</span></label>
+            <input type="number" step="0.01" name="original_price" placeholder="0.00" inputmode="decimal" />
+          </div>
+          <div class="field">
             <label>Minimum Accept</label>
             <input type="number" step="0.01" name="min_price" placeholder="0.00" />
           </div>
@@ -629,7 +634,7 @@
             <label>eBay Item Number</label>
             <input type="text" name="ebay_item_number" placeholder="e.g. 285123456789" />
           </div>
-          <div class="field">
+          <div class="field field-span-2">
             <label>eBay Listing URL</label>
             <input type="url" name="url_ebay" placeholder="https://ebay.com/itm/…" />
           </div>
@@ -954,6 +959,16 @@
           <label>Private Notes <small>for your eyes only, not exported to listings</small></label>
           <textarea name="private_notes" rows="4" placeholder="Source, purchase date, research links, pricing history…"></textarea>
         </div>
+      </section>
+
+      <!-- TAB: HISTORY -->
+      <section class="tab-panel" data-panel="history">
+        <div class="panel-intro">
+          <h3>History</h3>
+          <p>What changed on this item, newest first.</p>
+        </div>
+        <div id="historyList"></div>
+        <p class="hist-foot">Changes before this item's first recorded entry were not tracked.</p>
       </section>
 
       <footer class="modal-footer">

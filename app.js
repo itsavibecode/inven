@@ -91,6 +91,9 @@ const DEFAULT_FIELDS = {
   fee_other: '', fee_other_notes: '',
   // Photos & notes
   photos: [], private_notes: '',
+  // Activity log and sync/reminder state. Objects here are only templates:
+  // normalizeItem gives every item its own copy.
+  history: [], original_price: '', listing_sync: {}, reminders: {},
   // Meta
   created_at: '', updated_at: ''
 };
@@ -108,6 +111,14 @@ function normalizeItem(item) {
   Object.entries(LEGACY_VALUES).forEach(([field, map]) => {
     if (map[item[field]]) item[field] = map[item[field]];
   });
+  if (!Array.isArray(item.history) || item.history === DEFAULT_FIELDS.history) item.history = [];
+  ['listing_sync', 'reminders'].forEach(k => {
+    const v = item[k];
+    if (!v || typeof v !== 'object' || Array.isArray(v) || v === DEFAULT_FIELDS[k]) item[k] = {};
+  });
+  if (typeof item.original_price !== 'string') {
+    item.original_price = item.original_price == null ? '' : String(item.original_price);
+  }
   return item;
 }
 
@@ -155,6 +166,59 @@ function formatMoney(v) {
   if (!isFinite(n) || n === 0) return '';
   return '$' + n.toFixed(2);
 }
+function money2(v) {
+  const n = parseFloat(v);
+  return isFinite(n) ? n.toFixed(2) : '';
+}
+
+// ============ ACTIVITY LOG ============
+// Append-only. Entries: { at, source, kind, field?, from?, to?, note? }.
+const HISTORY_MONEY_FIELDS = ['price', 'original_price', 'cost', 'sold_price'];
+const HISTORY_FIELDS = {
+  name: 'Name', sku: 'SKU', category: 'Category', condition: 'Condition',
+  price: 'Price', original_price: 'First asking price', cost: 'Cost',
+  quantity: 'Quantity', location: 'Location', status: 'Status',
+  date_listed: 'Date listed', sold_platform: 'Sold on', sold_price: 'Sold price',
+  date_sold: 'Date sold', date_shipped: 'Date shipped', buyer: 'Buyer',
+  url_ebay: 'eBay link', url_poshmark: 'Poshmark link',
+  ebay_item_number: 'eBay item number', tracking_number: 'Tracking number'
+};
+
+function recordHistory(item, entry) {
+  if (!Array.isArray(item.history)) item.history = [];
+  item.history.push({ at: nowISO(), ...entry });
+}
+
+function historyValue(field, v) {
+  if (v == null) return '';
+  if (HISTORY_MONEY_FIELDS.includes(field)) return money2(v);
+  return String(v).trim();
+}
+
+// One user-source entry per changed field between two item snapshots.
+function recordFieldChanges(item, prev) {
+  Object.keys(HISTORY_FIELDS).forEach(field => {
+    const from = historyValue(field, prev[field]);
+    const to = historyValue(field, item[field]);
+    if (from === to) return;
+    recordHistory(item, {
+      source: 'user',
+      kind: field === 'price' ? 'price' : field === 'status' ? 'status' : 'field',
+      field, from, to
+    });
+  });
+}
+
+function recordPhotoChange(item, beforeCount, afterCount, source) {
+  const diff = afterCount - beforeCount;
+  if (!diff) return;
+  const n = Math.abs(diff);
+  recordHistory(item, {
+    source, kind: 'photos',
+    note: `${diff > 0 ? 'Added' : 'Removed'} ${n} photo${n === 1 ? '' : 's'}`
+  });
+}
+
 function slug(s) { return (s || '').toString().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, ''); }
 function csvEscape(v) {
   if (v === null || v === undefined) return '';
@@ -573,6 +637,7 @@ function openEditor(id = null) {
   form.reset();
   state.currentEditId = id;
   state.currentPhotos = [];
+  state.pendingImport = null;
 
   document.querySelectorAll('.tab-btn').forEach(b => b.classList.toggle('active', b.dataset.tab === 'basics'));
   document.querySelectorAll('.tab-panel').forEach(p => p.classList.toggle('active', p.dataset.panel === 'basics'));
@@ -615,6 +680,7 @@ function openEditor(id = null) {
   updatePnl();
   renderPhotoPreview();
   updateTitleCount();
+  renderHistory(id ? item : null);
   modal.classList.add('open');
   setTimeout(() => form.elements.name.focus(), 100);
 }
@@ -623,6 +689,7 @@ function closeEditor() {
   document.getElementById('itemModal').classList.remove('open');
   state.currentEditId = null;
   state.currentPhotos = [];
+  state.pendingImport = null;
   document.getElementById('beanieSuggest').classList.remove('open');
 }
 
@@ -639,6 +706,60 @@ function updateTitleCount() {
     counter.textContent = `${len} / 80${len > 50 ? ' (over Poshmark limit)' : ''}`;
     counter.className = 'char-count' + (len > 80 ? ' error' : len > 50 ? ' over' : '');
   }
+}
+
+// ============ HISTORY TAB ============
+function historySourceLabel(e) {
+  switch (e.source) {
+    case 'user': return { text: 'You', cls: 'you' };
+    case 'import': return { text: 'Import', cls: 'import' };
+    case 'backfill': return { text: 'Backfill', cls: 'import' };
+    case 'reminder': return { text: 'Reminder', cls: 'reminder' };
+    case 'sync': {
+      const note = String(e.note || '');
+      if (/poshmark/i.test(note)) return { text: 'Poshmark sync', cls: 'poshmark' };
+      if (/ebay/i.test(note)) return { text: 'eBay sync', cls: 'ebay' };
+      return { text: 'Sync', cls: 'ebay' };
+    }
+    default: return { text: 'System', cls: 'import' };
+  }
+}
+
+function historySentence(e) {
+  const note = e.note ? String(e.note) : '';
+  if (e.kind === 'created') return 'Created';
+  if (e.kind === 'price' || e.kind === 'status' || e.kind === 'field') {
+    const label = HISTORY_FIELDS[e.field] || e.field || 'Field';
+    let s;
+    if (e.from && e.to) s = `${label} ${e.from} to ${e.to}`;
+    else if (e.to) s = `${label} set to ${e.to}`;
+    else s = `${label} cleared`;
+    return note ? `${s} (${note})` : s;
+  }
+  if (e.kind === 'reminder') return note || 'Reminder sent';
+  return note || 'Updated';
+}
+
+function historyDate(iso) {
+  const d = new Date(iso);
+  if (isNaN(d.getTime())) return '';
+  return d.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
+}
+
+function renderHistory(item) {
+  const list = document.getElementById('historyList');
+  if (!list) return;
+  const entries = item && Array.isArray(item.history) ? item.history.filter(e => e && typeof e === 'object') : [];
+  if (!entries.length) {
+    list.innerHTML = '<p class="hist-empty">No changes recorded yet.</p>';
+    return;
+  }
+  // Same-second entries keep their stored order: reverse a copy, then a stable sort on time.
+  const rows = entries.slice().reverse().sort((a, b) => String(b.at || '').localeCompare(String(a.at || '')));
+  list.innerHTML = '<ol class="hist-list">' + rows.map(e => {
+    const src = historySourceLabel(e);
+    return `<li class="hist-row"><span class="hist-meta"><time datetime="${escapeHtml(e.at || '')}">${escapeHtml(historyDate(e.at))}</time> <span class="hist-pill hist-${src.cls}">${escapeHtml(src.text)}</span></span><span class="hist-text">${escapeHtml(historySentence(e))}</span></li>`;
+  }).join('') + '</ol>';
 }
 
 async function saveItem(e) {
@@ -658,23 +779,43 @@ async function saveItem(e) {
   data.quantity = parseInt(data.quantity, 10) || 1;
   data.photos = state.currentPhotos;
 
+  const pendingImport = state.pendingImport;
   let savedItem;
   if (state.currentEditId) {
     const idx = state.items.findIndex(i => i.id === state.currentEditId);
     if (idx >= 0) {
+      const prev = state.items[idx];
       data.id = state.currentEditId;
-      data.created_at = state.items[idx].created_at || nowISO();
+      data.created_at = prev.created_at || nowISO();
       data.updated_at = nowISO();
-      state.items[idx] = { ...DEFAULT_FIELDS, ...state.items[idx], ...data };
-      savedItem = state.items[idx];
+      const next = normalizeItem({ ...DEFAULT_FIELDS, ...prev, ...data });
+      // A listing import is logged as one entry, not itemised field by field.
+      if (!pendingImport) recordFieldChanges(next, prev);
+      // First price change: keep the old price as the first asking price (not itemised).
+      if (!historyValue('original_price', next.original_price)
+          && historyValue('price', prev.price) !== historyValue('price', next.price)
+          && historyValue('price', prev.price)) {
+        next.original_price = historyValue('price', prev.price);
+      }
+      recordPhotoChange(next, (prev.photos || []).length, (next.photos || []).length, 'user');
+      if (pendingImport) {
+        recordHistory(next, { source: 'import', kind: 'imported', note: `Filled ${pendingImport.filled} field${pendingImport.filled === 1 ? '' : 's'} from ${pendingImport.platform} listing` });
+      }
+      state.items[idx] = next;
+      savedItem = next;
     }
   } else {
     data.id = uid();
     data.created_at = nowISO();
     data.updated_at = nowISO();
-    savedItem = { ...DEFAULT_FIELDS, ...data };
+    savedItem = normalizeItem({ ...DEFAULT_FIELDS, ...data });
+    recordHistory(savedItem, { source: 'user', kind: 'created' });
+    if (pendingImport) {
+      recordHistory(savedItem, { source: 'import', kind: 'imported', note: `Filled ${pendingImport.filled} field${pendingImport.filled === 1 ? '' : 's'} from ${pendingImport.platform} listing` });
+    }
     state.items.unshift(savedItem);
   }
+  state.pendingImport = null;
   saveState();
   closeEditor();
   render();
@@ -925,6 +1066,8 @@ async function importFromListing(raw) {
     const item = r.item;
     const source = listingSource(item);
     const { filled, statusNote, conditionFromDescription: condFromDesc } = applyListing(item);
+    // Logged as one 'imported' entry when the editor is saved.
+    state.pendingImport = filled > 0 ? { platform: source === 'poshmark' ? 'Poshmark' : 'eBay', filled } : null;
     const title = `<strong>${escapeHtml(item.title)}</strong>`;
     let note = statusNote ? ' ' + escapeHtml(statusNote) : '';
     if (!item.ended && source === 'poshmark' && ['not_for_sale', 'reserved'].includes(item.status)) {
@@ -1393,9 +1536,12 @@ function exportJSON() {
   toast(`Exported ${state.items.length} items`, 'success');
 }
 
+// Activity log and sync/reminder state travel only in the JSON backup.
+const SHEET_SKIP_FIELDS = new Set(['history', 'listing_sync', 'reminders']);
+
 function exportCSV() {
   if (!state.items.length) { toast('No items to export', 'error'); return; }
-  const fields = Object.keys(DEFAULT_FIELDS).filter(f => f !== 'photos');
+  const fields = Object.keys(DEFAULT_FIELDS).filter(f => f !== 'photos' && !SHEET_SKIP_FIELDS.has(f));
   const header = fields.join(',');
   const rows = state.items.map(i => fields.map(f => csvEscape(i[f])).join(','));
   downloadBlob([header, ...rows].join('\n'), `ledger-${todayStr()}.csv`, 'text/csv');
@@ -1410,7 +1556,7 @@ async function exportXLSX() {
   try {
     toast('Building workbook…', '');
     const XLSX = await ensureXLSX();
-    const fields = Object.keys(DEFAULT_FIELDS).filter(f => f !== 'photos');
+    const fields = Object.keys(DEFAULT_FIELDS).filter(f => f !== 'photos' && !SHEET_SKIP_FIELDS.has(f));
     const rows = state.items.map(i => {
       const o = {};
       fields.forEach(f => { o[f] = i[f] == null ? '' : i[f]; });
@@ -1611,10 +1757,15 @@ function rowsToIncoming(rows, sourceLabel) {
 function applyImport(incoming, userBeanies, mode, formatLabel) {
   if (!incoming.length) throw new Error('No items found in file');
 
+  const isJson = /JSON/.test(formatLabel);
+  const importNote = (isJson ? 'JSON' : /spreadsheet/.test(formatLabel) ? 'XLSX' : 'CSV') + ' import';
+
   incoming = incoming.map(raw => {
     const item = { ...DEFAULT_FIELDS };
     Object.entries(raw).forEach(([k, v]) => {
-      if (k in DEFAULT_FIELDS) item[k] = v;
+      if (!(k in DEFAULT_FIELDS)) return;
+      if (!isJson && SHEET_SKIP_FIELDS.has(k)) return;
+      item[k] = v;
     });
     item.id = item.id || uid();
     item.created_at = item.created_at || nowISO();
@@ -1625,11 +1776,21 @@ function applyImport(incoming, userBeanies, mode, formatLabel) {
 
   if (mode === 'replace') {
     state.items = incoming;
+    incoming.forEach(imp => recordHistory(imp, { source: 'import', kind: 'imported', note: importNote }));
   } else {
     incoming.forEach(imp => {
       const existingIdx = state.items.findIndex(i => i.id === imp.id || (imp.sku && i.sku === imp.sku));
-      if (existingIdx >= 0) state.items[existingIdx] = imp;
-      else state.items.push(imp);
+      if (existingIdx >= 0) {
+        // A sheet import never carries the log, so keep the stored one.
+        if (!isJson) {
+          const old = state.items[existingIdx];
+          SHEET_SKIP_FIELDS.forEach(k => { imp[k] = old[k]; });
+        }
+        state.items[existingIdx] = imp;
+      } else {
+        state.items.push(imp);
+      }
+      recordHistory(imp, { source: 'import', kind: 'imported', note: importNote });
     });
   }
   saveState();
@@ -1692,7 +1853,7 @@ async function doImport() {
 const XLSX_MIME = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
 
 function templateFieldsAndExample() {
-  const skip = new Set(['id', 'created_at', 'updated_at', 'photos']);
+  const skip = new Set(['id', 'created_at', 'updated_at', 'photos', ...SHEET_SKIP_FIELDS]);
   const fields = Object.keys(DEFAULT_FIELDS).filter(f => !skip.has(f));
   // Plausible example values for the well-known fields — every column the
   // user might fill is demonstrated here. Fields not listed default to ''.
@@ -2175,6 +2336,11 @@ function submitSold(e) {
     return;
   }
   const buyer = document.getElementById('soldBuyer').value.trim();
+  const prevStatus = item.status;
+  if (prevStatus !== 'Sold') {
+    recordHistory(item, { source: 'user', kind: 'status', field: 'status', from: prevStatus, to: 'Sold' });
+  }
+  recordHistory(item, { source: 'user', kind: 'sold', note: `Marked sold on ${platform} for $${price.toFixed(2)}` });
   item.status = 'Sold';
   item.sold_platform = platform;
   item.sold_price = price.toFixed(2);
@@ -2338,7 +2504,7 @@ function closeBackfill() {
 // Downloads the listing photos and writes them into the item's own photos
 // array (never the open editor), then persists exactly as the editor does.
 // Resolves the number of photos added.
-async function backfillAttachPhotos(itemId, urls, extra) {
+async function backfillAttachPhotos(itemId, urls, extra, platform) {
   const got = [];
   for (const u of urls) {
     if (backfill.cancelled) break;
@@ -2350,6 +2516,10 @@ async function backfillAttachPhotos(itemId, urls, extra) {
   if (!live) return 0;
   live.photos = [...(Array.isArray(live.photos) ? live.photos.filter(Boolean) : []), ...got];
   if (extra) Object.assign(live, extra);
+  recordHistory(live, {
+    source: 'backfill', kind: 'photos',
+    note: `Added ${got.length} photo${got.length === 1 ? '' : 's'} from ${platform || 'listing'} listing`
+  });
   live.updated_at = nowISO();
   saveState();
   await persistItemPhotos(live);
@@ -2402,7 +2572,7 @@ async function backfillLinked(items) {
           backfill.stats.skipped++;
         }
       } else {
-        const added = await backfillAttachPhotos(it.id, urls);
+        const added = await backfillAttachPhotos(it.id, urls, null, listingSource(r.item) === 'poshmark' ? 'Poshmark' : 'eBay');
         if (added) {
           backfillLogSet(li, `${name}: ${added} photo${added === 1 ? '' : 's'}`, 'ok');
           backfill.stats.photos += added;
@@ -2591,7 +2761,7 @@ async function backfillUnlinked(items) {
       if (r.ok) urls = (r.item.photos || []).slice(0, BACKFILL_MAX_PHOTOS);
     } catch (err) { /* fall back to the closet cover below */ }
     if (!urls.length && chosen.c.cover) urls = [chosen.c.cover];
-    const added = urls.length ? await backfillAttachPhotos(it.id, urls) : 0;
+    const added = urls.length ? await backfillAttachPhotos(it.id, urls, null, 'Poshmark') : 0;
     if (added) {
       backfillLogSet(row, `${name}: linked, ${added} photo${added === 1 ? '' : 's'}`, 'ok');
       backfill.stats.photos += added;
@@ -2734,7 +2904,7 @@ function enterDemoMode() {
     return;
   }
   state.demoMode = true;
-  state.items = DEMO_ITEMS.map(i => ({ ...DEFAULT_FIELDS, ...i }));
+  state.items = DEMO_ITEMS.map(i => normalizeItem({ ...DEFAULT_FIELDS, ...i, history: (i.history || []).map(e => ({ ...e })) }));
   state.filter = { search: '', category: '', status: '', sort: 'created_desc', scope: '' };
   document.getElementById('searchInput').value = '';
   document.getElementById('filterCategory').value = '';
@@ -2857,6 +3027,8 @@ function onCloudAuthChanged(user) {
         });
         if (keptLocalPhotos) saveState();
         render();
+        if (state.currentEditId) renderHistory(state.items.find(i => i.id === state.currentEditId));
+        tryDeepLink();
         if (!cloudMigrationOffered) {
           cloudMigrationOffered = true;
           maybeOfferMigration();
@@ -2880,7 +3052,23 @@ function onCloudAuthChanged(user) {
     cloudMigrationOffered = false;
     loadState();
     render();
+    tryDeepLink();
   }
+}
+
+// ?item=<id> (from the reminder email) opens that item once items are loaded:
+// after the first cloud snapshot when signed in, from local storage otherwise.
+// The param is consumed either way. Ignored in demo mode.
+let deepLinkId = new URLSearchParams(location.search).get('item');
+
+function tryDeepLink() {
+  if (!deepLinkId || state.demoMode) return;
+  const id = deepLinkId;
+  deepLinkId = null;
+  const url = new URL(location.href);
+  url.searchParams.delete('item');
+  history.replaceState(null, '', url.toString());
+  if (state.items.some(i => i.id === id)) openEditor(id);
 }
 
 async function maybeOfferMigration() {
@@ -3104,6 +3292,9 @@ function init() {
     setTimeout(enterDemoMode, 50);
   }
 
+  // If Firebase never loads (blocked, offline), no auth event will arrive.
+  setTimeout(() => { if (!window.firebaseAuth) tryDeepLink(); }, 5000);
+
   document.getElementById('addBtn').onclick = () => openEditor();
   document.getElementById('modalClose').onclick = closeEditor;
   document.getElementById('cancelBtn').onclick = closeEditor;
@@ -3149,6 +3340,11 @@ function init() {
     el.tabIndex = 0;
     el.setAttribute('role', 'note');
     el.setAttribute('aria-label', el.dataset.tip || '');
+  });
+
+  const origPrice = document.querySelector('#itemForm [name="original_price"]');
+  if (origPrice) origPrice.addEventListener('blur', () => {
+    if (origPrice.value !== '') origPrice.value = money2(origPrice.value);
   });
 
   // Reference DB size, counted from the data instead of hardcoded copy.
