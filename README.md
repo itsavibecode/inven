@@ -4,27 +4,24 @@ A self-hosted inventory manager for Beanie Babies and resale collectibles. Dark 
 
 **Zero dependencies. Runs entirely in the browser. Free to host on GitHub Pages.**
 
-Current version: **v1.3.2**. See the [Changelog](#changelog) at the bottom for release history.
+Current version: **v1.4.0**. See the [Changelog](#changelog) at the bottom for release history.
 
 ---
 
 ## What's new in this version
 
-v1.3.2 makes Find missing photos pick better matches.
+v1.4.0 keeps an eye on your listings for you.
 
-- **Smarter title matching.** Common words (new, exclusive, socks, shirt, pin, loot crate, sizes, dates, anything in parentheses) no longer count toward a match. Only the words that say which item it is do. "Fight Club Socks" now finds "Fight Club Project Mayhem Socks" instead of any other pair of socks, and titles that share no distinctive word never match.
-- **Two choices per review.** When a match needs your call, the window shows the two best closet listings, each with its picture, score, and its own Accept button, plus Skip. The row clears the moment you click, so it cannot be double-clicked.
-- **Shared listings are visible.** If the closet listing is already linked to another item, the row says so and never links on its own. Two units of one listing are fine, but you now see it and confirm it.
+- **A history for every item.** Each item now has a History tab. It records price changes, status changes, sales, new photos, imports and reminders, with the date and who made the change. Changes made before this release are not in it.
+- **Listings are checked once a day.** The Ledger reads your public eBay and Poshmark listings and writes down price changes and listings that have ended. Before this, a price change on eBay never reached the app. Now it does, and the old price stays in the History tab.
+- **Reminders for listings that have not sold.** When a listing has been up for a set number of days (90 by default), you get an email. Turn it on in Settings, under Listing reminders. You can pick the days, the hour, and one digest or one email per item.
+- **See the age at a glance.** Listed items show "Listed 120 days" on their card. A new Aging tile at the top counts the ones past your limit, and two new sorts put the longest-listed or the next-due items first.
+- **Snooze, reset or turn off per item.** The Listing & Pricing tab has a Listing status and reminders block for each item.
+- **Open an item from the email.** The link in a reminder opens that item straight away.
 
-Before that: dead eBay links fall back to your closet, with clearer counts and true 44 px footer buttons on phones. And before that, a release about Poshmark, where most listings live:
+Reminders and the daily check need the companion lookup service to be switched on. Until then the controls are there, but the buttons say "Reminders are not switched on yet."
 
-- **Import from a Poshmark link.** The Add Item card now takes an eBay or a Poshmark listing link. Paste it and the title, price, condition, size, brand, color, description, listing date, and photos land in the form. If the seller left the real condition ("NWOT", "never worn") in the description while the listing just says Used, it is read from there. The category is picked from Poshmark's own category path.
-- **Mark sold.** Every card and table row that is not yet sold has a **Mark sold** button. One small window asks for the platform, sold price, date, and buyer, fills the standard fees, and the ship-by reminder appears right away. No editor, no tabs.
-- **Find missing photos.** Items that came over from a spreadsheet have no pictures. Settings now has a Photos section: it pulls photos from each item's listing link, and for items with no link it matches them by title against your Poshmark closet (add your closet username first). Close matches ask you before anything is linked.
-- **Tracking number.** A new field in the Shipping tab, searchable and kept in your exports.
-- **Demo banner fix.** On a narrow phone the banner icon no longer sits alone on its own line.
-
-Also recent, from earlier releases: a Buyer field and a ship-by reminder for sold items, the Poshmark prepaid-label rule in Auto-fill standard fees, and import of a listing from its eBay link.
+Before that: Find missing photos got better matching, Poshmark import, Mark sold, and import from an eBay link.
 
 The [Changelog](#changelog) has the full story of each release.
 
@@ -91,6 +88,14 @@ The [Changelog](#changelog) has the full story of each release.
 - **Downloadable templates** in both Excel and CSV, with every column plus a filled-in example row
 - **Import a single listing from its link**: paste an eBay or Poshmark listing URL (or an eBay item number) into the Add Item form and it pulls the title, price, condition, item specifics, and photos (eBay's official Browse API and Poshmark's public listing page, via a small Cloudflare Worker)
 
+### Activity log and listing reminders
+- **History tab** on every item: price, status, sale, photo, import and reminder changes with date and source (You, eBay sync, Poshmark sync, Import, Backfill, Reminder). Also records the first asking price, so a later price cut is easy to see
+- **Daily listing check**: reads your public eBay and Poshmark listings, records price changes, and marks listings that ended or sold out. It never changes anything on eBay or Poshmark
+- **Listing reminders** (Settings, Listing reminders): email when a listing has not sold after N days (7 to 365), as a digest or one email per item, at an hour you choose. Send test email, Run the check now, and Restore defaults are in the same section, with an Activity summary of the last check
+- **Per-item controls** (Listing & Pricing tab): reminders on, off or follow Settings, an interval override, snooze for 1 week, 1 month or 3 months, reset the countdown, and a Check listing now button
+- **Aging tile and sorts**: the dashboard counts listings past their limit; sort by Longest listed first or Next reminder first; cards show "Listed N days", "Reminder due" or "Listing ended"
+- **Open from the email**: `?item=<id>` opens that item's editor
+
 ### Polished UX
 - Grid and table views
 - Live search across names, SKUs, **UPCs**, tags, locations, buyers
@@ -99,6 +104,13 @@ The [Changelog](#changelog) has the full story of each release.
 - Keyboard shortcuts: `Esc` closes modals, `Cmd/Ctrl+S` saves, `Cmd/Ctrl+N` new item
 - Fully responsive: works on phones (barcode scanner needs HTTPS, which GitHub Pages provides), with 44 px tap targets and safe-area padding for the iPhone home-screen app
 - Keyboard friendly: every control, item card, and tooltip badge shows a teal focus ring
+
+### Known limitations
+- Reminders and the daily check run on a small companion lookup service, one owner account per service. They do nothing until it is configured.
+- When an eBay listing ends, eBay does not say whether it sold or was taken down, so the item is flagged and you mark the sale yourself with Mark sold.
+- The timezone for reminders comes from the browser that last saved the settings.
+- Email thumbnails use your photo links, which anyone who has the exact link can open.
+- If you save an item in the same second the daily check updates it, your save wins and the next check applies the listing's state again.
 
 ### Design
 - **Dark mode** with a charcoal base, teal accents, and Geist typography
@@ -197,6 +209,18 @@ No `node_modules`. No build step. Just open and use.
 ---
 
 ## Changelog
+
+### v1.4.0: Listing history, daily checks and aging reminders (2026-12-22)
+
+The owner asked a plain question: if the price changes on eBay, does the app find out and keep the old price as history? It did not. The app only knew what was typed into it, and it had no idea how long a listing had been sitting. This release closes both gaps.
+
+- **History tab and first asking price.** Every change to an item is written to a log you can read. The first asking price is kept so a price cut never loses the number it started from.
+- **Daily listing check.** The companion service reads each listed item's public eBay or Poshmark page, records price changes, and marks listings that ended. A Poshmark listing that shows as sold moves the item to Sold. An eBay listing that ends is only flagged, because eBay does not say why.
+- **Aging reminders.** An email after N days for listings that have not sold (default 90, then again after each reminder). One reminder per item per run, however overdue. Settings can be changed or restored to defaults without touching any item.
+- **Dashboard.** New Aging tile, two new sorts, and an age note on cards and table rows. The stats row now fits two per row on a phone.
+- **Per-item block.** Sync status, the facts behind the countdown, snooze, reset, interval override and a Check listing now button. These are saved with the item.
+- **Items open from the email** through a `?item=` link.
+- Reminders need the companion service to be switched on; the app shows "Reminders are not switched on yet." until it is.
 
 ### v1.3.2: Better photo matches, two choices, visible duplicates (2026-11-20)
 

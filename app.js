@@ -5,7 +5,7 @@
              Multi-format import/export
    ============================================================ */
 
-const APP_VERSION = '1.3.2';
+const APP_VERSION = '1.4.0';
 
 // What the UI prints where a value is missing (P&L rows, card SKU, days,
 // suggested price). An en dash reads as "nothing here" without looking
@@ -130,7 +130,14 @@ let state = {
   currentPhotos: [],
   filter: { search: '', category: '', status: '', sort: 'created_desc' },
   scanner: { stream: null, detector: null, loop: null },
-  demoMode: false
+  demoMode: false,
+  // Signed-in only: reminder settings (meta/reminders), run status
+  // (meta/reminderRuns), and whether the worker has reminders switched on.
+  reminderSettings: null, reminderRuns: null, reminderRunsState: 'idle',
+  remindersConfigured: false, healthChecked: false,
+  // Editor working copy of the item's reminder controls and the history notes
+  // to write on save (see applyReminderEdits).
+  editReminders: null, editReminderNotes: {}
 };
 
 // ============ STORAGE ============
@@ -218,6 +225,153 @@ function recordPhotoChange(item, beforeCount, afterCount, source) {
     note: `${diff > 0 ? 'Added' : 'Removed'} ${n} photo${n === 1 ? '' : 's'}`
   });
 }
+
+// ============ REMINDER RULES ============
+// Hand-copied subset of the worker's rules.js (PLAN section 3). Same names and
+// logic; diff the two when either changes. Dates are YYYY-MM-DD strings.
+const DEFAULT_REMINDER_SETTINGS = {
+  enabled: false, interval_days: 90, recipient_email: '', format: 'digest',
+  send_hour_local: 9, timezone: 'America/New_York', item_overrides_enabled: true,
+  platforms: { ebay: true, poshmark: false }, sync_enabled: true
+};
+const INACTIVE_SYNC_STATES = ['ended', 'sold_out', 'not_for_sale'];
+const DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
+
+function reminderParts(now, tz) {
+  const f = new Intl.DateTimeFormat('en-US', {
+    timeZone: tz, hourCycle: 'h23', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit'
+  });
+  const out = {};
+  f.formatToParts(now instanceof Date ? now : new Date(now)).forEach(p => { out[p.type] = p.value; });
+  return out;
+}
+function localDate(now, tz) {
+  const p = reminderParts(now, tz);
+  return `${p.year}-${p.month}-${p.day}`;
+}
+function localHour(now, tz) { return Number(reminderParts(now, tz).hour) % 24; }
+
+function isValidDate(s) {
+  const m = DATE_RE.exec(String(s || ''));
+  if (!m) return false;
+  const d = new Date(Date.UTC(+m[1], +m[2] - 1, +m[3]));
+  return d.getUTCFullYear() === +m[1] && d.getUTCMonth() === +m[2] - 1 && d.getUTCDate() === +m[3];
+}
+function toLocalDate(value, tz) {
+  if (value == null || value === '') return '';
+  const s = String(value);
+  if (isValidDate(s)) return s;
+  const t = Date.parse(s);
+  return Number.isFinite(t) ? localDate(new Date(t), tz) : '';
+}
+function addDays(date, n) {
+  const m = DATE_RE.exec(date);
+  return new Date(Date.UTC(+m[1], +m[2] - 1, +m[3] + n)).toISOString().slice(0, 10);
+}
+
+function remOf(item) { return (item && item.reminders) || {}; }
+function syncStateOf(item, platform) {
+  const ls = (item && item.listing_sync) || {};
+  return (ls[platform] && ls[platform].state) || 'unknown';
+}
+
+function effectiveInterval(item, settings) {
+  if (settings.item_overrides_enabled) {
+    const v = remOf(item).interval_days;
+    if (typeof v === 'number' && Number.isFinite(v) && v >= 7 && v <= 365) return Math.round(v);
+  }
+  return settings.interval_days;
+}
+function effectiveEnabled(item, settings) {
+  if (!settings.enabled) return false;
+  if (settings.item_overrides_enabled && remOf(item).enabled === false) return false;
+  return true;
+}
+function statusPlatforms(item, settings) {
+  const st = String((item && item.status) || '');
+  const out = [];
+  if (settings.platforms.ebay && (st === 'Listed - eBay' || st === 'Listed - Both')) out.push('ebay');
+  if (settings.platforms.poshmark && (st === 'Listed - Poshmark' || st === 'Listed - Both')) out.push('poshmark');
+  return out;
+}
+function qualifyingPlatforms(item, settings) {
+  return statusPlatforms(item, settings).filter(p => !INACTIVE_SYNC_STATES.includes(syncStateOf(item, p)));
+}
+function qualifies(item, settings) { return qualifyingPlatforms(item, settings).length > 0; }
+function isSnoozed(item, today) {
+  const s = remOf(item).snooze_until;
+  return isValidDate(s) && s > today;
+}
+// 'ok' | 'disabled' | 'not_qualifying' | 'no_date' | 'snoozed'
+function eligibilityReason(item, settings, today) {
+  if (!effectiveEnabled(item, settings)) return 'disabled';
+  if (!qualifies(item, settings)) return 'not_qualifying';
+  if (!isValidDate(item.date_listed)) return 'no_date';
+  if (isSnoozed(item, today)) return 'snoozed';
+  return 'ok';
+}
+function isEligible(item, settings, today) { return eligibilityReason(item, settings, today) === 'ok'; }
+function countdownBase(item, settings) {
+  const r = remOf(item);
+  return toLocalDate(r.last_sent_at, settings.timezone)
+    || toLocalDate(r.reset_at, settings.timezone)
+    || (isValidDate(item.date_listed) ? item.date_listed : '');
+}
+function nextAt(item, settings) {
+  const base = countdownBase(item, settings);
+  if (!base) return '';
+  const due = addDays(base, effectiveInterval(item, settings));
+  const snooze = remOf(item).snooze_until;
+  return isValidDate(snooze) && snooze > due ? snooze : due;
+}
+function isDue(item, settings, today) {
+  const base = countdownBase(item, settings);
+  return !!base && addDays(base, effectiveInterval(item, settings)) <= today;
+}
+function daysRemaining(item, settings, today) {
+  const n = nextAt(item, settings);
+  return n ? daysBetween(today, n) : null;
+}
+function listingAgeDays(item, today) {
+  return isValidDate(item.date_listed) ? daysBetween(item.date_listed, today) : null;
+}
+
+function normalizeReminderSettings(raw) {
+  const s = raw || {};
+  const d = DEFAULT_REMINDER_SETTINGS;
+  const p = s.platforms || {};
+  const int = (v, lo, hi, dflt) => {
+    const n = typeof v === 'number' ? v : (typeof v === 'string' && v.trim() !== '' ? Number(v) : NaN);
+    return Number.isFinite(n) && n >= lo && n <= hi ? Math.round(n) : dflt;
+  };
+  return {
+    enabled: s.enabled === true,
+    interval_days: int(s.interval_days, 7, 365, d.interval_days),
+    recipient_email: typeof s.recipient_email === 'string' ? s.recipient_email.trim() : '',
+    format: s.format === 'individual' ? 'individual' : 'digest',
+    send_hour_local: int(s.send_hour_local, 0, 23, d.send_hour_local),
+    timezone: validTimeZone(s.timezone) ? s.timezone : browserTimeZone(),
+    item_overrides_enabled: s.item_overrides_enabled !== false,
+    platforms: { ebay: p.ebay !== false, poshmark: p.poshmark === true },
+    sync_enabled: s.sync_enabled !== false
+  };
+}
+
+function validTimeZone(tz) {
+  try { new Intl.DateTimeFormat('en-US', { timeZone: tz }); return !!tz; } catch (e) { return false; }
+}
+
+function browserTimeZone() {
+  try { return Intl.DateTimeFormat().resolvedOptions().timeZone || DEFAULT_REMINDER_SETTINGS.timezone; }
+  catch (e) { return DEFAULT_REMINDER_SETTINGS.timezone; }
+}
+
+// Settings used for display: the saved ones when signed in, else the defaults
+// (90 days) so the demo still shows ages.
+function activeReminderSettings() {
+  return state.reminderSettings || normalizeReminderSettings({ timezone: browserTimeZone() });
+}
+function reminderToday(settings) { return localDate(new Date(), settings.timezone); }
 
 function slug(s) { return (s || '').toString().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, ''); }
 function csvEscape(v) {
@@ -350,6 +504,7 @@ function describeActiveFilters() {
   if (status) parts.push(`status ${status}`);
   if (scope === 'active') parts.push('the Active card');
   if (scope === 'sold') parts.push('the Sold card');
+  if (scope === 'aging') parts.push('the Aging card');
   const total = state.items.length;
   const lead = parts.length ? `Filtering by ${parts.join(', ')}.` : 'The current filters hide every item.';
   return `${lead} Clear filters to see all ${total} item${total === 1 ? '' : 's'}.`;
@@ -400,6 +555,38 @@ function shipByHtml(item) {
   return `<span class="ship-by${s.late ? ' late' : ''}">Ship by ${s.label}${s.late ? ' (late)' : ''}</span>`;
 }
 
+// Aging = listed on a platform the settings cover, listing still live, and
+// listed at least the effective interval. Works with default settings when
+// signed out so the demo shows it too.
+function isAging(item, s, today) {
+  if (!String(item.status || '').startsWith('Listed')) return false;
+  if (!qualifies(item, s)) return false;
+  const age = listingAgeDays(item, today);
+  return age != null && age >= effectiveInterval(item, s);
+}
+
+// { text, cls } for the "Listed N days" note, or null when it does not apply.
+function ageInfo(item) {
+  if (!String(item.status || '').startsWith('Listed')) return null;
+  const s = activeReminderSettings();
+  const today = reminderToday(s);
+  const live = statusPlatforms(item, { ...s, platforms: { ebay: true, poshmark: true } });
+  if (live.length && live.every(p => ['ended', 'sold_out'].includes(syncStateOf(item, p)))) {
+    return { text: 'Listing ended', cls: ' warn' };
+  }
+  const age = listingAgeDays(item, today);
+  if (age == null) return null;
+  if (effectiveEnabled(item, s) && qualifies(item, s) && !isSnoozed(item, today) && isDue(item, s, today)) {
+    return { text: 'Reminder due', cls: ' warn' };
+  }
+  return { text: `Listed ${age} day${age === 1 ? '' : 's'}`, cls: age >= effectiveInterval(item, s) ? ' warn' : '' };
+}
+
+function ageHtml(item) {
+  const a = ageInfo(item);
+  return a ? `<span class="age-note${a.cls}">${a.text}</span>` : '';
+}
+
 function renderStats() {
   const total = state.items.length;
   const active = state.items.filter(i => ['Listed - Poshmark','Listed - eBay','Listed - Both','Ready to List'].includes(i.status)).length;
@@ -412,6 +599,13 @@ function renderStats() {
   document.getElementById('statActive').textContent = active;
   document.getElementById('statSold').textContent = sold;
   document.getElementById('statValue').textContent = '$' + value.toFixed(0);
+  const rs = activeReminderSettings();
+  const rToday = reminderToday(rs);
+  const aging = state.items.filter(i => isAging(i, rs, rToday));
+  const agingValue = aging.reduce((sum, i) => sum + (parseFloat(i.price) || 0), 0);
+  document.getElementById('statAging').textContent = aging.length;
+  document.getElementById('statAgingBtn').title =
+    `Listed longer than ${rs.interval_days} days. Asking value $${agingValue.toFixed(2)}.`;
   // Reflect current scope filter on the stat cards
   const scope = state.filter.scope || '';
   document.querySelectorAll('.stat[data-scope]').forEach(el => {
@@ -459,7 +653,7 @@ function renderCard(item) {
         <div class="card-sku">${escapeHtml(item.sku || NO_VALUE)}</div>
         <div class="card-name">${escapeHtml(item.name || 'Untitled')}</div>
         <div class="card-meta">${metaParts.map((p, i) => i === 0 ? p : `<span class="card-meta-dot">·</span>${p}`).join(' ')}</div>
-        ${shipByHtml(item)}
+        ${shipByHtml(item)}${ageHtml(item)}
         <div class="card-footer">
           ${price}
           <span class="status-badge ${statusClass}">${escapeHtml(item.status || 'Draft')}</span>
@@ -482,7 +676,7 @@ function renderTable(items) {
       <td data-label="Category">${L(i.category || '')}</td>
       <td data-label="Year">${L(i.bb_year || '')}</td>
       <td data-label="Condition">${L(i.condition || '')}</td>
-      <td class="col-status" data-label="Status"><span class="status-badge status-${slug(i.status || 'draft')}">${L(i.status || 'Draft')}</span>${shipByHtml(i)}${markSoldButton(i)}</td>
+      <td class="col-status" data-label="Status"><span class="status-badge status-${slug(i.status || 'draft')}">${L(i.status || 'Draft')}</span>${shipByHtml(i)}${ageHtml(i)}${markSoldButton(i)}</td>
       <td class="col-price" data-label="Price">${formatMoney(i.status === 'Sold' || i.status === 'Shipped' ? i.sold_price : i.price) || NO_VALUE}</td>
       <td data-label="Location">${L(i.location || '')}</td>
     </tr>`).join('')}</tbody></table>`;
@@ -504,7 +698,10 @@ const SOLD_STATUSES = ['Sold', 'Shipped'];
 
 function applyFilters(items) {
   const { search, category, status, sort, scope } = state.filter;
+  const rs = activeReminderSettings();
+  const rToday = reminderToday(rs);
   let result = items.filter(i => {
+    if (scope === 'aging' && !isAging(i, rs, rToday)) return false;
     if (scope === 'active' && !ACTIVE_STATUSES.includes(i.status)) return false;
     if (scope === 'sold' && !SOLD_STATUSES.includes(i.status)) return false;
     if (category && i.category !== category) return false;
@@ -525,9 +722,19 @@ function applyFilters(items) {
     price_desc: (a, b) => (parseFloat(b.price) || 0) - (parseFloat(a.price) || 0),
     price_asc: (a, b) => (parseFloat(a.price) || 0) - (parseFloat(b.price) || 0),
     sku_asc: (a, b) => (a.sku || '').localeCompare(b.sku || '', undefined, { numeric: true }),
+    // Blank dates sort last.
+    listed_asc: (a, b) => blankLast(isValidDate(a.date_listed) ? a.date_listed : '', isValidDate(b.date_listed) ? b.date_listed : ''),
+    next_reminder: (a, b) => blankLast(nextAt(a, rs), nextAt(b, rs)),
   };
   result.sort(sorters[sort] || sorters.created_desc);
   return result;
+}
+
+function blankLast(a, b) {
+  if (!a && !b) return 0;
+  if (!a) return 1;
+  if (!b) return -1;
+  return a.localeCompare(b);
 }
 
 // ============ EDITOR ============
@@ -681,6 +888,11 @@ function openEditor(id = null) {
   renderPhotoPreview();
   updateTitleCount();
   renderHistory(id ? item : null);
+  state.editReminders = pickReminderControls(id ? item.reminders : null);
+  state.editReminderNotes = {};
+  document.getElementById('remSnoozeSel').selectedIndex = 0;
+  setReminderControlValues();
+  renderListingBlock();
   modal.classList.add('open');
   setTimeout(() => form.elements.name.focus(), 100);
 }
@@ -771,6 +983,13 @@ async function saveItem(e) {
     data[el.name] = (el.type === 'checkbox') ? el.checked : el.value;
   });
 
+  if (remIntervalInvalid) {
+    document.querySelectorAll('.tab-btn').forEach(b => b.classList.toggle('active', b.dataset.tab === 'listing'));
+    document.querySelectorAll('.tab-panel').forEach(p => p.classList.toggle('active', p.dataset.panel === 'listing'));
+    $id('remItemInterval').focus();
+    toast('Fix the reminder interval first', 'error');
+    return;
+  }
   if (!data.name.trim()) { toast('Name is required', 'error'); return; }
   if (!data.sku.trim()) { toast('SKU is required', 'error'); return; }
   const dup = state.items.find(i => i.sku === data.sku && i.id !== state.currentEditId);
@@ -798,6 +1017,7 @@ async function saveItem(e) {
         next.original_price = historyValue('price', prev.price);
       }
       recordPhotoChange(next, (prev.photos || []).length, (next.photos || []).length, 'user');
+      applyReminderEdits(next, prev);
       if (pendingImport) {
         recordHistory(next, { source: 'import', kind: 'imported', note: `Filled ${pendingImport.filled} field${pendingImport.filled === 1 ? '' : 's'} from ${pendingImport.platform} listing` });
       }
@@ -810,6 +1030,7 @@ async function saveItem(e) {
     data.updated_at = nowISO();
     savedItem = normalizeItem({ ...DEFAULT_FIELDS, ...data });
     recordHistory(savedItem, { source: 'user', kind: 'created' });
+    applyReminderEdits(savedItem, null);
     if (pendingImport) {
       recordHistory(savedItem, { source: 'import', kind: 'imported', note: `Filled ${pendingImport.filled} field${pendingImport.filled === 1 ? '' : 's'} from ${pendingImport.platform} listing` });
     }
@@ -2843,6 +3064,8 @@ function openSettings() {
       ? 'Exit demo and sign in to use this.'
       : '';
   }
+  renderReminderSettings();
+  if (isSignedIn()) fetchHealthOnce();
   document.getElementById('settingsModal').classList.add('open');
 }
 
@@ -2878,6 +3101,577 @@ async function wipeLocalData() {
   }
   // Reload so the app re-inits cleanly (auto-demo will fire if no inventory)
   location.reload();
+}
+
+// ============ LISTING REMINDERS ============
+const REMINDERS_OFF_TIP = 'Reminders are not switched on yet.';
+const EMAIL_SHAPE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const remPending = {};
+let remSaveTimer = null;
+let remActionBusy = false;
+let syncItemBusy = false;
+let remIntervalInvalid = false;
+let cloudUnsubReminders = null;
+let cloudUnsubRuns = null;
+
+function $id(id) { return document.getElementById(id); }
+function plural(n, one, many) { return `${n} ${n === 1 ? one : (many || one + 's')}`; }
+function hourLabel(h) { return `${h % 12 === 0 ? 12 : h % 12}:00 ${h < 12 ? 'AM' : 'PM'}`; }
+function signedInEmail() {
+  const u = window.firebaseAuth && window.firebaseAuth.currentUser;
+  return (u && u.email) || '';
+}
+
+function formatDay(ymd, withYear = true) {
+  const m = DATE_RE.exec(String(ymd || ''));
+  if (!m) return '';
+  const opts = withYear ? { month: 'short', day: 'numeric', year: 'numeric' } : { month: 'short', day: 'numeric' };
+  return new Date(+m[1], +m[2] - 1, +m[3]).toLocaleDateString('en-US', opts);
+}
+function formatIsoDay(iso) {
+  const d = new Date(iso);
+  return isNaN(d.getTime()) ? '' : d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+}
+function addMonths(date, n) {
+  const m = DATE_RE.exec(date);
+  const mo = +m[2] - 1 + n;
+  const last = new Date(Date.UTC(+m[1], mo + 1, 0)).getUTCDate();
+  return new Date(Date.UTC(+m[1], mo, Math.min(+m[3], last))).toISOString().slice(0, 10);
+}
+
+// Disables a button and gives the reason as a title; the optional info-tip
+// beside it carries the same text for keyboard and touch users.
+function setDisabledReason(btn, reason, tip) {
+  if (!btn) return;
+  btn.disabled = !!reason;
+  btn.title = reason || '';
+  if (tip) {
+    tip.hidden = !reason;
+    tip.dataset.tip = reason || '';
+    tip.setAttribute('aria-label', reason || '');
+  }
+}
+
+// ---- Worker calls ----
+// Resolves { ok:true, data } or { ok:false, message } where message is the toast text.
+async function callReminderRoute(path, body) {
+  const user = window.firebaseAuth && window.firebaseAuth.currentUser;
+  if (!user) return { ok: false, message: 'Sign in again to do that.' };
+  let token;
+  try { token = await user.getIdToken(); } catch (e) { return { ok: false, message: 'Sign in again to do that.' }; }
+  let res;
+  try {
+    res = await fetch(LISTING_WORKER_URL + path, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+      body: JSON.stringify(body || {})
+    });
+  } catch (e) {
+    return { ok: false, message: 'Could not reach the reminder service.' };
+  }
+  const data = await res.json().catch(() => ({}));
+  if (res.status === 503 && data.error === 'not_configured') {
+    state.remindersConfigured = false;
+    renderReminderSettings();
+    renderListingBlock();
+    return { ok: false, message: REMINDERS_OFF_TIP };
+  }
+  if (res.status === 401) return { ok: false, message: 'Sign in again to do that.' };
+  if (res.status === 400 && data.error === 'no_recipient') {
+    return { ok: false, message: 'Add a "Send to" address in Settings first.' };
+  }
+  if (!res.ok) return { ok: false, message: 'Could not reach the reminder service.' };
+  return { ok: true, data };
+}
+
+async function fetchHealthOnce() {
+  if (state.healthChecked) return;
+  try {
+    const res = await fetch(LISTING_WORKER_URL + '/health');
+    const d = await res.json();
+    state.remindersConfigured = !!(d && d.reminders && d.reminders.configured);
+    state.healthChecked = true;
+  } catch (e) { /* stays not configured; the next Settings open retries */ }
+  renderReminderSettings();
+  renderListingBlock();
+}
+
+function runSummaryMessage(r) {
+  if (r.skipped) {
+    const why = {
+      disabled: 'Turn on reminders or daily checks first.',
+      no_settings: 'Save your reminder settings first.',
+      locked: 'A check is already running.',
+      not_configured: REMINDERS_OFF_TIP
+    }[r.skipped];
+    return why || 'Nothing to check right now.';
+  }
+  const failed = Number(r.failed) || 0;
+  return `Check finished: ${plural(Number(r.sync_checked) || 0, 'listing')} checked, ${plural(Number(r.sync_changed) || 0, 'listing change')}, ${plural(Number(r.sent) || 0, 'reminder')} sent.` +
+    (failed ? ` ${plural(failed, 'reminder')} failed to send.` : '');
+}
+
+async function sendTestEmail() {
+  if (remActionBusy) return;
+  await flushReminderSave();
+  remActionBusy = true;
+  const btn = $id('rsTestBtn');
+  btn.textContent = 'Sending...';
+  renderReminderSettings();
+  const r = await callReminderRoute('/reminders/test-email', {});
+  remActionBusy = false;
+  btn.textContent = 'Send test email';
+  renderReminderSettings();
+  const to = (state.reminderSettings && state.reminderSettings.recipient_email) || signedInEmail();
+  toast(r.ok ? `Test email sent to ${to}.` : r.message, r.ok ? 'success' : 'error');
+}
+
+async function runReminderCheck() {
+  if (remActionBusy) return;
+  const okRun = await confirmDialog('Run the listing check now?',
+    'This checks your listings right away and sends any reminders that are due. Continue?',
+    { okLabel: 'Run now', cancelLabel: 'Cancel', okClass: 'btn-primary' });
+  if (!okRun) return;
+  await flushReminderSave();
+  remActionBusy = true;
+  const btn = $id('rsRunBtn');
+  btn.textContent = 'Running...';
+  renderReminderSettings();
+  const r = await callReminderRoute('/reminders/run', { ignoreHour: true });
+  remActionBusy = false;
+  btn.textContent = 'Run the check now';
+  renderReminderSettings();
+  if (!r.ok) { toast(r.message, 'error'); return; }
+  toast(runSummaryMessage(r.data), r.data.skipped ? '' : 'success');
+}
+
+function syncStatesSummary(ls) {
+  const parts = [];
+  ['ebay', 'poshmark'].forEach(p => {
+    const st = ls && ls[p] && ls[p].state;
+    if (st && st !== 'unknown') parts.push(`${p === 'ebay' ? 'eBay' : 'Poshmark'} ${syncStateText(p, st)}`);
+  });
+  return parts.join(', ');
+}
+
+async function checkListingNow() {
+  if (syncItemBusy || !state.currentEditId) return;
+  const id = state.currentEditId;
+  syncItemBusy = true;
+  const btn = $id('syncItemBtn');
+  btn.textContent = 'Checking...';
+  btn.disabled = true;
+  const r = await callReminderRoute('/reminders/sync-item', { itemId: id });
+  syncItemBusy = false;
+  btn.textContent = 'Check listing now';
+  renderListingBlock();
+  if (!r.ok) { toast(r.message, 'error'); return; }
+  const d = r.data;
+  if (d.skipped === 'no_link') { toast('Add an eBay item number or a Poshmark link first.', ''); return; }
+  if (d.skipped === 'not_listed') { toast('Only listed items can be checked.', ''); return; }
+  if (d.error) { toast('Could not check the listing right now.', 'error'); return; }
+  // The cloud snapshot carries the worker's changes; read them back from state.
+  const fresh = state.items.find(i => i.id === id);
+  const summary = syncStatesSummary((fresh && fresh.listing_sync) || d.listing_sync) || 'no change';
+  toast(`Checked: ${summary}`, 'success');
+  renderListingBlock();
+}
+
+// ---- Settings: Listing reminders ----
+function syncStateText(platform, st) {
+  if (platform === 'ebay') return st === 'ended' ? 'listing is no longer active' : 'active';
+  return { available: 'available', sold_out: 'sold out', not_for_sale: 'not for sale', ended: 'listing is no longer available' }[st] || st;
+}
+
+function setFieldError(errEl, inputEl, msg) {
+  errEl.hidden = !msg;
+  errEl.textContent = msg || '';
+  inputEl.setAttribute('aria-invalid', msg ? 'true' : 'false');
+}
+
+function validateReminderPatch(patch) {
+  let ok = true;
+  if ('interval_days' in patch) {
+    const n = patch.interval_days;
+    const bad = !(Number.isInteger(n) && n >= 7 && n <= 365);
+    setFieldError($id('rsIntervalErr'), $id('rsInterval'), bad ? 'Enter a whole number of days from 7 to 365.' : '');
+    if (bad) ok = false;
+  }
+  if ('recipient_email' in patch) {
+    const bad = !EMAIL_SHAPE.test(patch.recipient_email);
+    setFieldError($id('rsEmailErr'), $id('rsEmail'), bad ? 'Enter a valid email address, like name@example.com.' : '');
+    if (bad) ok = false;
+  }
+  if ('send_hour_local' in patch) {
+    const n = patch.send_hour_local;
+    if (!(Number.isInteger(n) && n >= 0 && n <= 23)) ok = false;
+  }
+  return ok;
+}
+
+async function writeReminderSettings(patch) {
+  if (!isSignedIn() || !window.firestoreApi) return false;
+  const base = state.reminderSettings || normalizeReminderSettings({ recipient_email: signedInEmail() });
+  const merged = { ...base, ...patch, platforms: { ...base.platforms, ...(patch.platforms || {}) }, timezone: browserTimeZone() };
+  const doc = { ...normalizeReminderSettings(merged), updated_at: nowISO() };
+  state.reminderSettings = doc;
+  render();
+  renderReminderSettings();
+  renderListingBlock();
+  try {
+    await window.firestoreApi.setMeta(cloudUid, 'reminders', doc);
+    return true;
+  } catch (err) {
+    console.error('Saving reminder settings failed:', err);
+    toast('Could not save the reminder settings. Check your connection and try again.', 'error');
+    return false;
+  }
+}
+
+function flushReminderSave() {
+  clearTimeout(remSaveTimer);
+  const patch = { ...remPending };
+  Object.keys(remPending).forEach(k => delete remPending[k]);
+  if (!Object.keys(patch).length) return Promise.resolve(true);
+  return writeReminderSettings(patch);
+}
+
+// Validates first; a bad value shows under its field and is never written.
+function queueReminderSave(patch, delay) {
+  if (!validateReminderPatch(patch)) return;
+  Object.assign(remPending, patch);
+  clearTimeout(remSaveTimer);
+  if (delay) remSaveTimer = setTimeout(flushReminderSave, delay);
+  else flushReminderSave();
+}
+
+async function restoreReminderDefaults() {
+  const ok = await confirmDialog('Restore defaults',
+    'Put the reminder settings back to their defaults? Your items and their reminder history are not changed.',
+    { okLabel: 'Restore', okClass: 'btn-primary' });
+  if (!ok) return;
+  clearTimeout(remSaveTimer);
+  Object.keys(remPending).forEach(k => delete remPending[k]);
+  setFieldError($id('rsIntervalErr'), $id('rsInterval'), '');
+  setFieldError($id('rsEmailErr'), $id('rsEmail'), '');
+  const saved = await writeReminderSettings({
+    ...DEFAULT_REMINDER_SETTINGS, platforms: { ...DEFAULT_REMINDER_SETTINGS.platforms }, recipient_email: signedInEmail()
+  });
+  if (saved) toast('Reminder settings restored to defaults', 'success');
+}
+
+function setIfIdle(el, value) {
+  if (document.activeElement === el) return;
+  if (el.type === 'checkbox') el.checked = !!value; else el.value = value;
+}
+
+function nextCheckText(s, runs) {
+  if (!s.enabled && !s.sync_enabled) return 'Next check: none, because reminders and daily checks are both off.';
+  const now = new Date();
+  const today = localDate(now, s.timezone);
+  const ranToday = runs && runs.last_run_local_date === today;
+  const day = (!ranToday && localHour(now, s.timezone) <= s.send_hour_local) ? today : addDays(today, 1);
+  return `Next check: ${formatDay(day, false)}, ${hourLabel(s.send_hour_local)} (${s.timezone}).`;
+}
+
+function renderReminderActivity() {
+  const box = $id('rsActivity');
+  if (!box) return;
+  const s = activeReminderSettings();
+  const line = (txt, cls = '') => `<p class="rs-line${cls}">${escapeHtml(txt)}</p>`;
+  if (state.reminderRunsState === 'error') {
+    box.innerHTML = line('Could not load the activity. Check your connection and reopen Settings.', ' rs-err');
+    return;
+  }
+  if (state.reminderRunsState !== 'ready') {
+    box.innerHTML = line('Loading activity...');
+    return;
+  }
+  const runs = state.reminderRuns;
+  const parts = [];
+  if (!runs || !runs.last_run_at) {
+    parts.push(line('No check has run yet.'));
+  } else {
+    const when = new Date(runs.last_run_at).toLocaleString('en-US', {
+      month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', timeZone: s.timezone
+    });
+    const lr = runs.last_run || {};
+    parts.push(line(`Last check: ${when}. ${plural(Number(lr.sync_checked) || 0, 'listing')} checked, ${plural(Number(lr.sync_changed) || 0, 'listing change')}, ${plural(Number(lr.sent) || 0, 'reminder')} sent.`));
+    const errs = Array.isArray(lr.errors) ? lr.errors.filter(Boolean) : [];
+    if (errs.length) parts.push(line(`Last problem: ${errs[0]}`, ' rs-err'));
+  }
+  parts.push(line(nextCheckText(s, runs)));
+  box.innerHTML = parts.join('');
+}
+
+function renderReminderSettings() {
+  const signed = isSignedIn();
+  const out = $id('remSignedOut');
+  const controls = $id('remControls');
+  if (!out || !controls) return;
+  out.hidden = signed;
+  controls.hidden = !signed;
+  if (!signed) return;
+  const s = activeReminderSettings();
+  setIfIdle($id('rsEnabled'), s.enabled);
+  setIfIdle($id('rsInterval'), s.interval_days);
+  setIfIdle($id('rsEmail'), s.recipient_email || signedInEmail());
+  setIfIdle($id('rsFormat'), s.format);
+  setIfIdle($id('rsHour'), String(s.send_hour_local));
+  setIfIdle($id('rsPoshmark'), s.platforms.poshmark);
+  setIfIdle($id('rsOverrides'), s.item_overrides_enabled);
+  setIfIdle($id('rsSync'), s.sync_enabled);
+  $id('rsTz').textContent = s.timezone;
+  const off = !state.remindersConfigured;
+  $id('rsNotConfigured').hidden = !off;
+  ['rsTestBtn', 'rsRunBtn'].forEach(id => {
+    const b = $id(id);
+    b.disabled = off || remActionBusy;
+    b.title = off ? REMINDERS_OFF_TIP : '';
+  });
+  $id('rsRestoreBtn').disabled = remActionBusy;
+  renderReminderActivity();
+}
+
+function subscribeReminderMeta(user) {
+  state.reminderRunsState = 'loading';
+  cloudUnsubReminders = window.firestoreApi.subscribeMeta(user.uid, 'reminders',
+    (data) => {
+      state.reminderSettings = normalizeReminderSettings({
+        ...(data || {}),
+        recipient_email: (data && data.recipient_email) || user.email || ''
+      });
+      render();
+      renderReminderSettings();
+      renderListingBlock();
+    },
+    (err) => {
+      console.error('Reminder settings listener failed:', err);
+      toast('Could not load the reminder settings.', 'error');
+    });
+  cloudUnsubRuns = window.firestoreApi.subscribeMeta(user.uid, 'reminderRuns',
+    (data) => {
+      state.reminderRuns = data;
+      state.reminderRunsState = 'ready';
+      renderReminderActivity();
+    },
+    (err) => {
+      console.error('Reminder activity listener failed:', err);
+      state.reminderRunsState = 'error';
+      renderReminderActivity();
+    });
+  fetchHealthOnce();
+}
+
+function unsubscribeReminderMeta() {
+  if (cloudUnsubReminders) { cloudUnsubReminders(); cloudUnsubReminders = null; }
+  if (cloudUnsubRuns) { cloudUnsubRuns(); cloudUnsubRuns = null; }
+  clearTimeout(remSaveTimer);
+  Object.keys(remPending).forEach(k => delete remPending[k]);
+  state.reminderSettings = null;
+  state.reminderRuns = null;
+  state.reminderRunsState = 'idle';
+  renderReminderSettings();
+}
+
+function wireReminderSettings() {
+  const hour = $id('rsHour');
+  if (!hour) return;
+  for (let h = 0; h < 24; h++) hour.add(new Option(hourLabel(h), String(h)));
+  $id('rsEnabled').onchange = e => queueReminderSave({ enabled: e.target.checked }, 0);
+  $id('rsInterval').addEventListener('input', e => {
+    const raw = e.target.value.trim();
+    queueReminderSave({ interval_days: raw === '' ? NaN : Number(raw) }, 400);
+  });
+  $id('rsEmail').addEventListener('input', e => queueReminderSave({ recipient_email: e.target.value.trim() }, 400));
+  $id('rsFormat').onchange = e => queueReminderSave({ format: e.target.value }, 0);
+  hour.onchange = e => queueReminderSave({ send_hour_local: Number(e.target.value) }, 0);
+  $id('rsPoshmark').onchange = e => queueReminderSave({ platforms: { poshmark: e.target.checked } }, 0);
+  $id('rsOverrides').onchange = e => queueReminderSave({ item_overrides_enabled: e.target.checked }, 0);
+  $id('rsSync').onchange = e => queueReminderSave({ sync_enabled: e.target.checked }, 0);
+  $id('rsTestBtn').onclick = sendTestEmail;
+  $id('rsRunBtn').onclick = runReminderCheck;
+  $id('rsRestoreBtn').onclick = restoreReminderDefaults;
+}
+
+// ---- Item editor: Listing status and reminders ----
+function pickReminderControls(r) {
+  const x = r || {};
+  return {
+    enabled: typeof x.enabled === 'boolean' ? x.enabled : null,
+    interval_days: typeof x.interval_days === 'number' ? x.interval_days : null,
+    snooze_until: isValidDate(x.snooze_until) ? x.snooze_until : '',
+    reset_at: isValidDate(x.reset_at) ? x.reset_at : ''
+  };
+}
+
+function syncLineText(platform, ls) {
+  const label = platform === 'ebay' ? 'eBay' : 'Poshmark';
+  const st = ls.state;
+  const checked = ls.checked_at ? `, checked ${formatIsoDay(ls.checked_at)}` : '';
+  if (st === 'ended') return `${label}: ${syncStateText(platform, st)}`;
+  return `${label}: ${syncStateText(platform, st)}${checked}`;
+}
+
+function priceDropCount(item) {
+  return (item.history || []).filter(e => {
+    if (!e || e.kind !== 'price') return false;
+    const from = parseFloat(e.from), to = parseFloat(e.to);
+    return isFinite(from) && isFinite(to) && to < from;
+  }).length;
+}
+
+function reminderFacts(item, saved) {
+  const s = activeReminderSettings();
+  const today = reminderToday(s);
+  const facts = [];
+  const age = listingAgeDays(item, today);
+  if (age != null) facts.push(`Listed ${plural(age, 'day')}`);
+  const first = money2(item.original_price) || money2(item.price);
+  if (first) facts.push(`First asked $${first}`);
+  const drops = priceDropCount(saved || {});
+  if (drops) facts.push(plural(drops, 'price drop'));
+  const reason = eligibilityReason(item, s, today);
+  if (isSnoozed(item, today)) {
+    facts.push(`Snoozed until ${formatDay(item.reminders.snooze_until)}`);
+  } else if (reason === 'disabled') {
+    facts.push('Reminders off');
+  } else if (reason === 'no_date') {
+    facts.push('Add a listing date to get reminders');
+  } else if (reason === 'not_qualifying') {
+    facts.push('No reminders: the listing is not live on a platform you get reminders for');
+  } else {
+    const n = nextAt(item, s);
+    const d = daysRemaining(item, s, today);
+    facts.push(d <= 0 ? `Next reminder ${formatDay(n)} (due now)` : `Next reminder ${formatDay(n)} (in ${plural(d, 'day')})`);
+  }
+  const rem = (saved && saved.reminders) || {};
+  const count = Number(rem.count) || 0;
+  if (count) {
+    const last = toLocalDate(rem.last_sent_at, s.timezone);
+    facts.push(`${plural(count, 'reminder')} sent${last ? `, last ${formatDay(last)}` : ''}`);
+  }
+  return facts;
+}
+
+function renderListingBlock() {
+  const block = $id('listingStatusBlock');
+  const form = $id('itemForm');
+  if (!block || !form) return;
+  const saved = state.currentEditId ? state.items.find(i => i.id === state.currentEditId) : null;
+  const f = form.elements;
+  const status = f.status.value;
+  const known = !!saved && ['ebay', 'poshmark'].some(p => syncStateOf(saved, p) !== 'unknown');
+  block.hidden = !(String(status).startsWith('Listed') || known);
+  if (block.hidden) return;
+
+  const ls = (saved && saved.listing_sync) || {};
+  const lines = ['ebay', 'poshmark']
+    .filter(p => syncStateOf(saved || {}, p) !== 'unknown')
+    .map(p => syncLineText(p, ls[p]));
+  $id('listingSyncLines').innerHTML = (lines.length ? lines : ['Not checked yet'])
+    .map(t => `<li>${escapeHtml(t)}</li>`).join('');
+
+  const links = [];
+  const ebayUrl = f.url_ebay.value.trim();
+  const poshUrl = f.url_poshmark.value.trim();
+  if (/^https?:\/\//i.test(ebayUrl)) links.push(`<a href="${escapeHtml(ebayUrl)}" target="_blank" rel="noopener">Open on eBay</a>`);
+  if (/^https?:\/\//i.test(poshUrl)) links.push(`<a href="${escapeHtml(poshUrl)}" target="_blank" rel="noopener">Open on Poshmark</a>`);
+  $id('listingLinks').innerHTML = links.join('');
+
+  const pseudo = {
+    ...(saved || {}), status,
+    date_listed: f.date_listed.value, price: f.price.value, original_price: f.original_price.value,
+    reminders: { ...((saved && saved.reminders) || {}), ...state.editReminders }
+  };
+  $id('reminderFacts').innerHTML = reminderFacts(pseudo, saved).map(t => `<li>${escapeHtml(t)}</li>`).join('');
+
+  const btn = $id('syncItemBtn');
+  if (!syncItemBusy) {
+    let reason = '';
+    if (!isSignedIn() || state.demoMode) reason = 'Sign in to check listings.';
+    else if (!state.remindersConfigured) reason = REMINDERS_OFF_TIP;
+    else if (!state.currentEditId) reason = 'Save the item first.';
+    setDisabledReason(btn, reason, $id('syncItemTip'));
+  }
+}
+
+function setReminderControlValues() {
+  const w = state.editReminders;
+  $id('remItemEnabled').value = w.enabled === true ? 'on' : w.enabled === false ? 'off' : '';
+  $id('remItemInterval').value = w.interval_days == null ? '' : String(w.interval_days);
+  setFieldError($id('remItemIntervalErr'), $id('remItemInterval'), '');
+  remIntervalInvalid = false;
+}
+
+function wireListingBlock() {
+  const form = $id('itemForm');
+  if (!form) return;
+  ['status'].forEach(n => form.elements[n].addEventListener('change', renderListingBlock));
+  ['date_listed', 'price', 'original_price', 'url_ebay', 'url_poshmark'].forEach(n => {
+    form.elements[n].addEventListener('input', renderListingBlock);
+  });
+  $id('remItemEnabled').onchange = e => {
+    state.editReminders.enabled = e.target.value === 'on' ? true : e.target.value === 'off' ? false : null;
+    renderListingBlock();
+  };
+  $id('remItemInterval').addEventListener('input', e => {
+    const raw = e.target.value.trim();
+    const n = Number(raw);
+    if (raw === '') {
+      state.editReminders.interval_days = null;
+      remIntervalInvalid = false;
+      setFieldError($id('remItemIntervalErr'), e.target, '');
+    } else if (Number.isInteger(n) && n >= 7 && n <= 365) {
+      state.editReminders.interval_days = n;
+      remIntervalInvalid = false;
+      setFieldError($id('remItemIntervalErr'), e.target, '');
+    } else {
+      remIntervalInvalid = true;
+      setFieldError($id('remItemIntervalErr'), e.target, 'Enter a whole number of days from 7 to 365, or leave blank.');
+    }
+    renderListingBlock();
+  });
+  $id('remSnoozeBtn').onclick = () => {
+    const today = reminderToday(activeReminderSettings());
+    const v = $id('remSnoozeSel').value;
+    const until = v === '7' ? addDays(today, 7) : addMonths(today, v === '1m' ? 1 : 3);
+    state.editReminders.snooze_until = until;
+    state.editReminderNotes.snooze = `Snoozed until ${formatDay(until)}`;
+    renderListingBlock();
+  };
+  $id('remResetBtn').onclick = () => {
+    state.editReminders.reset_at = reminderToday(activeReminderSettings());
+    state.editReminderNotes.reset = true;
+    renderListingBlock();
+  };
+  $id('remUseSettingsBtn').onclick = () => {
+    state.editReminders.enabled = null;
+    state.editReminders.interval_days = null;
+    state.editReminders.snooze_until = '';
+    state.editReminderNotes.snooze = '';
+    setReminderControlValues();
+    renderListingBlock();
+  };
+  $id('syncItemBtn').onclick = checkListingNow;
+}
+
+// Merges the editor's reminder controls into the item being saved (only keys
+// that changed) and logs the snooze/reset the user chose.
+function applyReminderEdits(next, prev) {
+  const wc = state.editReminders;
+  if (!wc) return;
+  const before = pickReminderControls(prev && prev.reminders);
+  const rem = { ...(next.reminders || {}) };
+  Object.keys(before).forEach(k => { if (wc[k] !== before[k]) rem[k] = wc[k]; });
+  next.reminders = rem;
+  const notes = state.editReminderNotes || {};
+  if (notes.snooze && wc.snooze_until !== before.snooze_until) {
+    recordHistory(next, { source: 'user', kind: 'reminder', note: notes.snooze });
+  }
+  if (notes.reset && wc.reset_at !== before.reset_at) {
+    recordHistory(next, { source: 'user', kind: 'reminder', note: 'Countdown reset' });
+  }
 }
 
 // ============ DEMO MODE ============
@@ -2987,6 +3781,7 @@ function onCloudAuthChanged(user) {
   if (cloudUnsubItems) { cloudUnsubItems(); cloudUnsubItems = null; }
   if (cloudUnsubBeanies) { cloudUnsubBeanies(); cloudUnsubBeanies = null; }
   cloudUserBeanies = [];
+  unsubscribeReminderMeta();
 
   if (user) {
     // If demo auto-loaded for a visitor whose Firebase session is now
@@ -3027,7 +3822,10 @@ function onCloudAuthChanged(user) {
         });
         if (keptLocalPhotos) saveState();
         render();
-        if (state.currentEditId) renderHistory(state.items.find(i => i.id === state.currentEditId));
+        if (state.currentEditId) {
+          renderHistory(state.items.find(i => i.id === state.currentEditId));
+          renderListingBlock();
+        }
         tryDeepLink();
         if (!cloudMigrationOffered) {
           cloudMigrationOffered = true;
@@ -3047,11 +3845,13 @@ function onCloudAuthChanged(user) {
       user.uid,
       (beanies) => { cloudUserBeanies = beanies; }
     );
+    subscribeReminderMeta(user);
   } else {
     cloudUid = null;
     cloudMigrationOffered = false;
     loadState();
     render();
+    renderReminderSettings();
     tryDeepLink();
   }
 }
@@ -3246,6 +4046,8 @@ function init() {
   });
   const findPhotosBtn = document.getElementById('findPhotosBtn');
   if (findPhotosBtn) findPhotosBtn.onclick = openPhotoBackfill;
+  wireReminderSettings();
+  wireListingBlock();
 
   // Mark sold and photo backfill modals: like the editor, no backdrop close.
   // X, Cancel, Save/Done, or Escape.
